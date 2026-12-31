@@ -1,11 +1,11 @@
 import time
 import httpx
-from typing import List
+from typing import List, AsyncGenerator
 from app.providers.base import BaseProvider, CompletionRequest, CompletionResponse
 
 class GeminiProvider(BaseProvider):
     """
-    Adapter for secondary provider models via OpenRouter API.
+    Adapter for secondary provider models via OpenRouter API with SSE streaming.
     """
 
     DEFAULT_MODEL_MAP = {
@@ -24,7 +24,7 @@ class GeminiProvider(BaseProvider):
                 "HTTP-Referer": "http://localhost:8000",
                 "X-Title": "LLM Gateway Project"
             },
-            timeout=30.0
+            timeout=60.0
         )
 
     def provider_name(self) -> str:
@@ -40,8 +40,6 @@ class GeminiProvider(BaseProvider):
     async def generate(self, request: CompletionRequest) -> CompletionResponse:
         start_time = time.perf_counter()
         target_model = self.map_model(request.model)
-
-        # Allow enough tokens for reasoning models to finish thinking and output answer
         tokens = request.max_tokens if request.max_tokens and request.max_tokens > 50 else 150
 
         payload = {
@@ -62,7 +60,6 @@ class GeminiProvider(BaseProvider):
         raw_usage = data.get("usage", {})
         choices = data.get("choices", [])
 
-        # Ensure content is never None for reasoning models
         for choice in choices:
             msg = choice.get("message", {})
             if not msg.get("content") and msg.get("reasoning"):
@@ -83,8 +80,26 @@ class GeminiProvider(BaseProvider):
             cost_usd=0.0
         )
 
-    async def stream(self, request: CompletionRequest):
-        raise NotImplementedError("Streaming coming soon.")
+    async def stream(self, request: CompletionRequest) -> AsyncGenerator[str, None]:
+        target_model = self.map_model(request.model)
+        tokens = request.max_tokens if request.max_tokens and request.max_tokens > 50 else 150
+
+        payload = {
+            "model": target_model,
+            "messages": [msg.model_dump() for msg in request.messages],
+            "temperature": request.temperature,
+            "max_tokens": tokens,
+            "stream": True
+        }
+
+        async with self.client.stream("POST", "/chat/completions", json=payload) as response:
+            if response.status_code != 200:
+                err_body = await response.aread()
+                raise Exception(f"OpenRouter Streaming Error [{response.status_code}]: {err_body.decode('utf-8')}")
+
+            async for line in response.aiter_lines():
+                if line:
+                    yield f"{line}\n\n"
 
     async def health_check(self) -> bool:
         try:

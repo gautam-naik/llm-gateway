@@ -1,11 +1,11 @@
 import time
 import httpx
-from typing import List
+from typing import List, AsyncGenerator
 from app.providers.base import BaseProvider, CompletionRequest, CompletionResponse
 
 class GroqProvider(BaseProvider):
     """
-    Adapter for Groq LPU inference cloud using its OpenAI-compatible endpoint.
+    Adapter for Groq LPU inference cloud supporting both standard and SSE streaming.
     """
 
     DEFAULT_MODEL_MAP = {
@@ -23,7 +23,7 @@ class GroqProvider(BaseProvider):
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json"
             },
-            timeout=30.0
+            timeout=60.0
         )
 
     def provider_name(self) -> str:
@@ -73,8 +73,28 @@ class GroqProvider(BaseProvider):
             cost_usd=0.0
         )
 
-    async def stream(self, request: CompletionRequest):
-        raise NotImplementedError("Streaming will be implemented on Streaming Day.")
+    async def stream(self, request: CompletionRequest) -> AsyncGenerator[str, None]:
+        """
+        Yields Server-Sent Event (SSE) chunks directly from upstream Groq LPUs.
+        """
+        target_model = self.map_model(request.model)
+        payload = {
+            "model": target_model,
+            "messages": [msg.model_dump() for msg in request.messages],
+            "temperature": request.temperature,
+            "max_tokens": request.max_tokens,
+            "top_p": request.top_p,
+            "stream": True
+        }
+
+        async with self.client.stream("POST", "/chat/completions", json=payload) as response:
+            if response.status_code != 200:
+                err_body = await response.aread()
+                raise Exception(f"Groq Streaming Error [{response.status_code}]: {err_body.decode('utf-8')}")
+
+            async for line in response.aiter_lines():
+                if line:
+                    yield f"{line}\n\n"
 
     async def health_check(self) -> bool:
         try:

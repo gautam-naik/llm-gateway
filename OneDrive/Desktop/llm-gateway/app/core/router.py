@@ -1,5 +1,5 @@
 import time
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Tuple, AsyncGenerator
 import structlog
 
 from app.providers.base import CompletionRequest, CompletionResponse, BaseProvider
@@ -35,7 +35,6 @@ class FailoverRouter:
         force_fail_primary: bool = False,
         bypass_cache: bool = False
     ) -> Tuple[CompletionResponse, Dict[str, Any]]:
-        # 1. Exact Cache Lookup
         if not bypass_cache and not force_fail_primary:
             cached_response, lookup_ms = await exact_cache.get(request)
             if cached_response:
@@ -48,7 +47,6 @@ class FailoverRouter:
                 }
                 return cached_response, cache_meta
 
-        # 2. Cache Miss -> Primary Provider
         primary_provider = self.registry.resolve_provider_for_model(request.model)
         primary_name = primary_provider.provider_name()
         primary_cb = self._get_circuit_breaker(primary_name)
@@ -61,15 +59,11 @@ class FailoverRouter:
             "circuit_state": primary_cb.state.value,
         }
 
-        # 3. Attempt Primary Provider
         if primary_cb.allow_request() and not force_fail_primary:
             try:
                 failover_meta["attempts"] += 1
-                logger.info("attempting_primary_provider", provider=primary_name, model=request.model)
                 response = await primary_provider.generate(request)
                 primary_cb.record_success()
-                
-                # Save to cache
                 await exact_cache.set(request, response)
                 return response, failover_meta
             except Exception as e:
@@ -78,10 +72,8 @@ class FailoverRouter:
                 failover_meta["primary_error"] = str(e)
         else:
             reason = "Simulated outage (Chaos Test)" if force_fail_primary else f"Circuit for {primary_name} is OPEN"
-            logger.warn("primary_bypassed", provider=primary_name, reason=reason)
             failover_meta["primary_error"] = reason
 
-        # 4. Fallback Provider
         fallback_name = self.FALLBACK_MAP.get(primary_name)
         fallback_provider = self.registry.get_provider(fallback_name)
 
@@ -104,14 +96,6 @@ class FailoverRouter:
             stream=False
         )
 
-        logger.info(
-            "executing_failover",
-            from_provider=primary_name,
-            to_provider=fallback_name,
-            original_model=request.model,
-            fallback_model=fallback_model
-        )
-
         failover_meta["failover_occurred"] = True
         failover_meta["fallback_provider"] = fallback_name
         failover_meta["fallback_model"] = fallback_model
@@ -125,3 +109,49 @@ class FailoverRouter:
         except Exception as fallback_err:
             fallback_cb.record_failure(str(fallback_err))
             raise Exception(f"All providers failed! Primary: {failover_meta.get('primary_error')} | Fallback: {fallback_err}")
+
+    async def stream_with_failover(
+        self,
+        request: CompletionRequest,
+        force_fail_primary: bool = False
+    ) -> AsyncGenerator[str, None]:
+        """
+        Routes and streams SSE chunks with pre-stream circuit checking and failover.
+        """
+        primary_provider = self.registry.resolve_provider_for_model(request.model)
+        primary_name = primary_provider.provider_name()
+        primary_cb = self._get_circuit_breaker(primary_name)
+
+        use_fallback = force_fail_primary or not primary_cb.allow_request()
+
+        if not use_fallback:
+            try:
+                logger.info("streaming_primary_provider", provider=primary_name, model=request.model)
+                async for chunk in primary_provider.stream(request):
+                    yield chunk
+                primary_cb.record_success()
+                return
+            except Exception as e:
+                primary_cb.record_failure(str(e))
+                logger.warn("primary_stream_failed_failing_over", provider=primary_name, error=str(e))
+                use_fallback = True
+
+        # Fallback Streaming
+        fallback_name = self.FALLBACK_MAP.get(primary_name)
+        fallback_provider = self.registry.get_provider(fallback_name)
+        if not fallback_provider:
+            raise Exception(f"Primary provider '{primary_name}' failed to stream and no fallback is registered.")
+
+        fallback_model = self.MODEL_FALLBACK.get(request.model, fallback_provider.list_models()[0])
+        fallback_request = CompletionRequest(
+            model=fallback_model,
+            messages=request.messages,
+            temperature=request.temperature,
+            max_tokens=request.max_tokens,
+            top_p=request.top_p,
+            stream=True
+        )
+
+        logger.info("streaming_fallback_provider", fallback_provider=fallback_name, fallback_model=fallback_model)
+        async for chunk in fallback_provider.stream(fallback_request):
+            yield chunk
