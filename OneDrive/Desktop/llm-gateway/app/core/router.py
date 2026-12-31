@@ -5,18 +5,11 @@ import structlog
 from app.providers.base import CompletionRequest, CompletionResponse, BaseProvider
 from app.providers.registry import ProviderRegistry
 from app.core.circuit_breaker import CircuitBreaker, CircuitState
+from app.cache.exact import exact_cache
 
 logger = structlog.get_logger()
 
 class FailoverRouter:
-    """
-    Intelligent Request Router equipped with:
-    - Dynamic Prefix Resolution
-    - Per-Provider Circuit Breakers
-    - Automatic Downstream Failover with Parameter Sanitization
-    - Telemetry Injection
-    """
-
     FALLBACK_MAP = {
         "groq": "gemini",
         "gemini": "groq",
@@ -39,29 +32,45 @@ class FailoverRouter:
     async def execute_with_failover(
         self, 
         request: CompletionRequest,
-        force_fail_primary: bool = False
+        force_fail_primary: bool = False,
+        bypass_cache: bool = False
     ) -> Tuple[CompletionResponse, Dict[str, Any]]:
-        """
-        Executes completion request with automatic circuit breaking and failover.
-        """
+        # 1. Exact Cache Lookup
+        if not bypass_cache and not force_fail_primary:
+            cached_response, lookup_ms = await exact_cache.get(request)
+            if cached_response:
+                cache_meta = {
+                    "cache_hit": True,
+                    "cache_type": "exact_redis",
+                    "lookup_latency_ms": lookup_ms,
+                    "failover_occurred": False,
+                    "tokens_saved": cached_response.usage.get("total_tokens", 0)
+                }
+                return cached_response, cache_meta
+
+        # 2. Cache Miss -> Primary Provider
         primary_provider = self.registry.resolve_provider_for_model(request.model)
         primary_name = primary_provider.provider_name()
         primary_cb = self._get_circuit_breaker(primary_name)
 
         failover_meta = {
+            "cache_hit": False,
             "failover_occurred": False,
             "primary_provider": primary_name,
             "attempts": 0,
             "circuit_state": primary_cb.state.value,
         }
 
-        # 1. Attempt Primary Provider
+        # 3. Attempt Primary Provider
         if primary_cb.allow_request() and not force_fail_primary:
             try:
                 failover_meta["attempts"] += 1
                 logger.info("attempting_primary_provider", provider=primary_name, model=request.model)
                 response = await primary_provider.generate(request)
                 primary_cb.record_success()
+                
+                # Save to cache
+                await exact_cache.set(request, response)
                 return response, failover_meta
             except Exception as e:
                 primary_cb.record_failure(str(e))
@@ -72,7 +81,7 @@ class FailoverRouter:
             logger.warn("primary_bypassed", provider=primary_name, reason=reason)
             failover_meta["primary_error"] = reason
 
-        # 2. Primary failed or circuit open -> Execute Failover!
+        # 4. Fallback Provider
         fallback_name = self.FALLBACK_MAP.get(primary_name)
         fallback_provider = self.registry.get_provider(fallback_name)
 
@@ -83,7 +92,6 @@ class FailoverRouter:
         if not fallback_cb.allow_request():
             raise Exception(f"Both primary ({primary_name}) and fallback ({fallback_name}) circuits are OPEN!")
 
-        # Translate model and sanitize temperature to safe range (0.7)
         fallback_model = self.MODEL_FALLBACK.get(request.model, fallback_provider.list_models()[0])
         safe_temperature = 0.7 if (request.temperature and request.temperature > 2.0) else request.temperature
 
@@ -112,6 +120,7 @@ class FailoverRouter:
         try:
             response = await fallback_provider.generate(fallback_request)
             fallback_cb.record_success()
+            await exact_cache.set(request, response)
             return response, failover_meta
         except Exception as fallback_err:
             fallback_cb.record_failure(str(fallback_err))

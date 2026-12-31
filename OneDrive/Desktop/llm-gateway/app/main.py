@@ -9,6 +9,7 @@ from app.providers.groq import GroqProvider
 from app.providers.gemini import GeminiProvider
 from app.providers.registry import ProviderRegistry
 from app.core.router import FailoverRouter
+from app.db.redis import redis_manager
 
 load_dotenv()
 logger = structlog.get_logger()
@@ -20,10 +21,9 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 app = FastAPI(
     title="Multi-Provider LLM Gateway",
     version="1.0.0",
-    description="Production-grade, OpenAI-compatible Gateway with Failover & Circuit Breakers"
+    description="Production-grade, OpenAI-compatible Gateway with Redis Caching, Failover & Circuit Breakers"
 )
 
-# Registry & Failover Router instances
 registry = ProviderRegistry()
 router = FailoverRouter(registry=registry)
 
@@ -33,6 +33,11 @@ async def startup_event():
         registry.register(GroqProvider(api_key=GROQ_API_KEY))
     if GEMINI_API_KEY:
         registry.register(GeminiProvider(api_key=GEMINI_API_KEY))
+    await redis_manager.get_client()
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    await redis_manager.close()
 
 async def verify_api_key(authorization: str = Header(None)):
     if not authorization or not authorization.startswith("Bearer "):
@@ -55,11 +60,15 @@ async def health_check():
         name: router._get_circuit_breaker(name).state.value
         for name in registry._providers.keys()
     }
+    redis_client = await redis_manager.get_client()
+    redis_status = "online" if redis_client else "offline"
+
     overall = "healthy" if any(s == "online" for s in provider_status.values()) else "unhealthy"
     return {
         "status": overall,
         "providers": provider_status,
-        "circuits": circuit_states
+        "circuits": circuit_states,
+        "cache": {"redis": redis_status}
     }
 
 @app.get("/v1/models")
@@ -74,12 +83,14 @@ async def list_models(token: str = Depends(verify_api_key)):
 async def chat_completions(
     request: CompletionRequest,
     token: str = Depends(verify_api_key),
-    x_simulate_outage: bool = Header(False)
+    x_simulate_outage: bool = Header(False),
+    x_bypass_cache: bool = Header(False)
 ):
     try:
-        response, failover_meta = await router.execute_with_failover(
+        response, routing_meta = await router.execute_with_failover(
             request=request,
-            force_fail_primary=x_simulate_outage
+            force_fail_primary=x_simulate_outage,
+            bypass_cache=x_bypass_cache
         )
         
         response_dict = response.model_dump()
@@ -87,7 +98,7 @@ async def chat_completions(
             "provider": response.provider,
             "latency_ms": response.latency_ms,
             "cost_usd": response.cost_usd,
-            "failover": failover_meta
+            "routing": routing_meta
         }
         return response_dict
         
