@@ -1,87 +1,59 @@
 import time
 from enum import Enum
-import structlog
 
-logger = structlog.get_logger()
+class CircuitBreakerState(Enum):
+    CLOSED = "CLOSED"
+    OPEN = "OPEN"
+    HALF_OPEN = "HALF_OPEN"
 
-class CircuitState(str, Enum):
-    CLOSED = "CLOSED"       # Healthy: Requests pass through
-    OPEN = "OPEN"           # Tripped: Requests fail fast / redirect to fallback
-    HALF_OPEN = "HALF_OPEN" # Testing: Allowing one canary request to test recovery
+class CircuitBreakerOpenException(Exception):
+    """Raised when request is rejected because the circuit is OPEN."""
+    pass
+
+CircuitBreakerOpenError = CircuitBreakerOpenException
 
 class CircuitBreaker:
-    """
-    Lightweight, thread-safe Circuit Breaker state machine.
-    Protects downstream providers from being hammered when degraded.
-    """
-    def __init__(
-        self,
-        provider_name: str,
-        failure_threshold: int = 3,       # Number of failures before tripping
-        recovery_timeout_seconds: int = 30 # Seconds to stay OPEN before testing recovery
-    ):
-        self.provider_name = provider_name
+    def __init__(self, name: str, failure_threshold: int = 3, recovery_timeout: float = 30.0):
+        self.name = name
         self.failure_threshold = failure_threshold
-        self.recovery_timeout_seconds = recovery_timeout_seconds
-
-        self.state = CircuitState.CLOSED
+        self.recovery_timeout = recovery_timeout
+        self.state = CircuitBreakerState.CLOSED
         self.failure_count = 0
         self.last_state_change = time.time()
 
-    def allow_request(self) -> bool:
-        """Determines whether a request should be attempted with this provider."""
-        current_time = time.time()
+    def _update_state(self):
+        now = time.time()
+        if self.state == CircuitBreakerState.OPEN:
+            if now - self.last_state_change > self.recovery_timeout:
+                print(f"[CIRCUIT BREAKER: {self.name}] Transitioning OPEN -> HALF_OPEN (Trial probe allowed)")
+                self.state = CircuitBreakerState.HALF_OPEN
+                self.last_state_change = now
 
-        if self.state == CircuitState.CLOSED:
-            return True
+    async def call(self, func, *args, **kwargs):
+        self._update_state()
 
-        if self.state == CircuitState.OPEN:
-            # Check if cooldown has expired
-            if current_time - self.last_state_change > self.recovery_timeout_seconds:
-                self.state = CircuitState.HALF_OPEN
-                self.last_state_change = current_time
-                logger.info(
-                    "circuit_breaker_half_open",
-                    provider=self.provider_name,
-                    msg="Cooldown expired. Testing canary request."
-                )
-                return True
-            return False
+        if self.state == CircuitBreakerState.OPEN:
+            raise CircuitBreakerOpenException(f"Provider '{self.name}' circuit is OPEN. Outage detected.")
 
-        if self.state == CircuitState.HALF_OPEN:
-            # In half-open, let requests through one by one
-            return True
+        try:
+            result = await func(*args, **kwargs)
+            if self.state == CircuitBreakerState.HALF_OPEN:
+                print(f"[CIRCUIT BREAKER: {self.name}] Probe successful. Transitioning HALF_OPEN -> CLOSED")
+                self.state = CircuitBreakerState.CLOSED
+                self.failure_count = 0
+                self.last_state_change = time.time()
+            elif self.state == CircuitBreakerState.CLOSED:
+                self.failure_count = 0
+            return result
 
-        return False
+        except Exception as e:
+            self.failure_count += 1
+            now = time.time()
+            print(f"[CIRCUIT BREAKER: {self.name}] Error caught (Count: {self.failure_count}/{self.failure_threshold}): {e}")
 
-    def record_success(self):
-        """Called when a request to this provider succeeds."""
-        if self.state != CircuitState.CLOSED:
-            logger.info(
-                "circuit_breaker_recovered",
-                provider=self.provider_name,
-                msg="Provider recovered! Resetting circuit to CLOSED."
-            )
-        self.state = CircuitState.CLOSED
-        self.failure_count = 0
-        self.last_state_change = time.time()
+            if self.failure_count >= self.failure_threshold or self.state == CircuitBreakerState.HALF_OPEN:
+                print(f"[CIRCUIT BREAKER: {self.name}] Threshold reached! Tripping circuit -> OPEN for {self.recovery_timeout}s")
+                self.state = CircuitBreakerState.OPEN
+                self.last_state_change = now
 
-    def record_failure(self, error_msg: str = ""):
-        """Called when a request to this provider fails."""
-        self.failure_count += 1
-        logger.warn(
-            "circuit_breaker_recorded_failure",
-            provider=self.provider_name,
-            failures=self.failure_count,
-            threshold=self.failure_threshold,
-            error=error_msg
-        )
-
-        if self.state == CircuitState.HALF_OPEN or self.failure_count >= self.failure_threshold:
-            self.state = CircuitState.OPEN
-            self.last_state_change = time.time()
-            logger.error(
-                "circuit_breaker_tripped_open",
-                provider=self.provider_name,
-                msg="Circuit tripped to OPEN! Provider will be bypassed."
-            )
+            raise e
