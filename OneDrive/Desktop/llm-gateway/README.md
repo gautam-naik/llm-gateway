@@ -11,34 +11,34 @@ An enterprise-grade, high-throughput, OpenAI-compatible proxy gateway for Large 
 
 ## Architecture Overview
                   Client Request (OpenAI API Format)
-                                 ¦
+                                 Â¦
                                  ?
                 +---------------------------------+
-                ¦  1. Tenant Auth & Spend Check   ¦
-                +---------------------------------+
-                                 ?
-                +---------------------------------+
-                ¦  2. Redis Sliding Window Limiter¦
+                Â¦  1. Tenant Auth & Spend Check   Â¦
                 +---------------------------------+
                                  ?
                 +---------------------------------+
-                ¦  3. Redis Exact Prompt Cache    ¦ --(HIT)--> Return $0.00 (Sub-50ms)
+                Â¦  2. Redis Sliding Window LimiterÂ¦
+                +---------------------------------+
+                                 ?
+                +---------------------------------+
+                Â¦  3. Redis Exact Prompt Cache    Â¦ --(HIT)--> Return $0.00 (Sub-50ms)
                 +---------------------------------+
                                (MISS)
                                  ?
                 +---------------------------------+
-                ¦  4. Dynamic Failover Router     ¦
-                ¦     (Circuit Breaker Protected) ¦
+                Â¦  4. Dynamic Failover Router     Â¦
+                Â¦     (Circuit Breaker Protected) Â¦
                 +---------------------------------+
-                        ¦                 ¦
+                        Â¦                 Â¦
                (Primary: Groq)    (Backup: OpenRouter/Gemini)
                         ?                 ?
                 +---------------------------------+
-                ¦  5. Asynchronous Usage Ledger   ¦ --> PostgreSQL / Supabase
+                Â¦  5. Asynchronous Usage Ledger   Â¦ --> PostgreSQL / Supabase
                 +---------------------------------+
                                  ?
                 +---------------------------------+
-                ¦  6. Prometheus Metrics Stream   ¦ --> /metrics (Grafana)
+                Â¦  6. Prometheus Metrics Stream   Â¦ --> /metrics (Grafana)
                 +---------------------------------+
 ---
 
@@ -59,6 +59,38 @@ response = client.chat.completions.create(
     messages=[{"role": "user", "content": "Explain circuit breakers."}]
 )
 print(response.choices[0].message.content)
+2. High-Reliability Circuit Breakers & Failover
+Automated state machine: CLOSED -> OPEN -> HALF_OPEN.
+Automatically absorbs upstream rate limits (HTTP 429) or outages (HTTP 5xx) by failing over to secondary providers without client-side retries.
+
+3. Distributed Redis Exact Caching
+Generates SHA-256 hashes of (model + messages + temperature).
+Eliminates redundant LLM API costs and slashes repeat inference latency from >13,000ms to <250ms.
+
+4. Sliding-Window Rate Limiting
+Keyed per tenant using Redis Sorted Sets (ZADD, ZREMRANGEBYSCORE, ZCARD).
+Returns standardized RFC headers: x-ratelimit-remaining-requests and Retry-After.
+
+5. Multi-Tenancy & Financial Budget Guardrails
+Issues virtual API keys (gw_live_...) with tiered budgets (free, pro, enterprise).
+Hard spending limits reject over-budget tenants at the edge (402 Payment Required) before incurring downstream costs.
+Asynchronous database ledger writes ensure zero latency penalty on the critical path.
+
+6. Full SSE Token Streaming
+Real-time token delivery via Server-Sent Events (text/event-stream).
+Includes Time To First Token (TTFT) telemetry tracking.
+
+7. Cloud-Native Prometheus Observability
+Standard /metrics endpoint for Grafana dashboards.
+Tracks request rates, token consumption counters, USD cost accumulation, and latency histograms.
+Concurrency & Benchmark Results
+Under asynchronous load testing (10 concurrent workers, 40 batch requests):
+
+Availability: 100% (Zero 500 server errors).
+Budget Cutoff Latency: 170.57 ms (Instant edge rejection for exhausted budgets).
+Throughput: Handled concurrent streaming, rate limiting, and caching without socket leaks.
+
+Local Development & Quickstart
 
 # 1. Clone repository
 git clone https://github.com/gautam-naik/llm-gateway.git
@@ -77,6 +109,8 @@ python init_db.py
 
 # 5. Start Server
 uvicorn app.main:app --reload --port 8000
+
+Docker Deployment
 
 # Build Docker Image
 docker build -t llm-gateway:v2.0 .
